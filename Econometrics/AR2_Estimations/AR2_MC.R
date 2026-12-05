@@ -6,8 +6,8 @@ library(ggplot2); library(parallel)
 nobs = 100 ; burn_in = 200
 R = 1000
 
-fig_dir <- "Econometrics/figures"; res_dir <- "Econometrics/results"
-dir.create(fig_dir, showWarnings = FALSE); dir.create(res_dir, showWarnings = FALSE)
+fig_dir <- "Econometrics/AR2_Estimations/figures"; res_dir <- "Econometrics/AR2_Estimations/results"   # paths from the repo root
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE); dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
 # [1] Data ----
 ## True parameters
 b = matrix(c(
@@ -16,7 +16,7 @@ b = matrix(c(
     -0.5 #b_2
     ), ncol = 1)
 sig2 = 1.2
-coefs <- c("b_0" = b[1], "b_1" = b[2], "b_2" = b[3], "sigma^2" = sig2)
+coefs <- c("b_0" = b[1], "b_1" = b[2], "b_2" = b[3], "sigma2" = sig2)
 
 ## Stationarity Check [All have to be True]
 b[2] + b[3] < 1; b[3] - b[2] < 1; abs(b[3]) <1
@@ -188,91 +188,121 @@ MC_comp <- function(.est, .se, .coefs_truth = coefs){
 ## Monte Carlo estimation ----
 ### This is only one repetition
 ## One replication: simulate, estimate with every method, return a table (methods x 8)
-pack <- function(fit) setNames(c(fit$betas, fit$sigma_2, fit$standard_errors), c("b_0", "b_1", "b_2", "sigma2", "se_b_0", "se_b_1", "se_b_2", "se_sigma2"))
+safe <- function(fit) tryCatch(fit, error = function(e) NULL) # a failed estimation returns NULL instead of stopping the run
+pack <- function(fit) setNames(if (is.null(fit)) rep(NA, 8) else c(fit$betas, fit$sigma_2, fit$standard_errors), c("b_0", "b_1", "b_2", "sigma2", "se_b_0", "se_b_1", "se_b_2", "se_sigma2"))
 MC_est <- function(r, n, .lambdas, .n_pre = 20){
     y_all <- sim_ar2(coefs, n + .n_pre)
     y_pre <- y_all[1:.n_pre]; y_r <- y_all[-(1:.n_pre)] # pre-sample (prior only) + estimation sample
-    fits <- list(OLS = est_ols(y_r), MLE = est_mle(y_r))
+    fits <- list(OLS = safe(est_ols(y_r)), MLE = safe(est_mle(y_r)))
     for(l in .lambdas){
-        fits[[paste0("MN_", l)]] <- est_gibbs(y_r, .draws = 5000, .burn_in = 500, .lambda = l, .m = c(0, 1, 0), .a = 0.01, .d = 0.01)   # Minnesota
-        fits[[paste0("SS_", l)]] <- est_gibbs_ss(y_r, y_pre, .lambda = l) # steady-state
+        fits[[paste0("MN_", l)]] <- safe(est_gibbs(y_r, .draws = 5000, .burn_in = 500, .lambda = l, .m = c(0, 1, 0), .a = 0.01, .d = 0.01))   # Minnesota
+        fits[[paste0("SS_", l)]] <- safe(est_gibbs_ss(y_r, y_pre, .lambda = l))                                                             # steady-state
     }
     return(t(sapply(fits, pack)))
 }
 
 ## Parallel set up: workers start empty, so send them the functions
-cl <- makeCluster(detectCores() - 1)
-clusterExport(cl, c("sim_ar2", "est_ols", "est_mle", "est_gibbs", "est_gibbs_ss", "pack", "coefs"))
+cl <- makeCluster(detectCores() - 3)
+clusterExport(cl, c("sim_ar2", "est_ols", "est_mle", "est_gibbs", "est_gibbs_ss", "pack", "coefs", "safe"))
 clusterSetRNGStream(cl, 190799)
 
 ## Run
 lambdas <- c(0.05, 0.1, 0.2, 0.3, 0.5, 1, 5)
 sizes <- c(25, 50, 75, 100, 250)
 stats <- list(); est_all <- list()
+stats <- list(); est_all <- list()
+pb <- txtProgressBar(max = length(sizes) * R, style = 3)                               # one bar for the whole run
 for(n in sizes){
-    t_0 <- Sys.time()
-    res <- parLapply(cl, 1:R, MC_est, n = n, .lambdas = lambdas) # R tables (methods x 8)
+    res <- list()
+    for(b in split(1:R, ceiling(seq_len(R) / length(cl)))){                             # batches: one replication per worker
+        res <- c(res, parLapply(cl, b, MC_est, n = n, .lambdas = lambdas))
+        setTxtProgressBar(pb, getTxtProgressBar(pb) + length(b))
+    }
     methods <- setNames(nm = rownames(res[[1]]))
-    est <- lapply(methods, function(m) t(sapply(res, function(x) x[m, 1:4]))) # R x 4 estimates per method
-    se  <- lapply(methods, function(m) t(sapply(res, function(x) x[m, 5:8]))) # R x 4 standard errors per method
+    est <- lapply(methods, function(m) t(sapply(res, function(x) x[m, 1:4])))      # R x 4 estimates per method
+    se  <- lapply(methods, function(m) t(sapply(res, function(x) x[m, 5:8])))      # R x 4 standard errors per method
     # Store results
     stats[[paste0("n_", n)]] <- Map(MC_comp, est, se)
     est_all[[paste0("n_", n)]] <- est
-    cat(sprintf("n = %d done in %.1f min\n", n, as.numeric(difftime(Sys.time(), t_0, units = "mins"))))
 }
+sapply(est_all, function(e) sapply(e, function(m) sum(is.na(m[, 1]))))
+close(pb)
 stopCluster(cl)
 
 ## Save Monte Carlo output
 saveRDS(list(est = est_all, stats = stats, truth = coefs, R = R, sizes = sizes, lambdas = lambdas), file.path(res_dir, "AR2_MC_results.rds"))
 
-
 # [4] Monte Carlo results ----
-cols <- c(OLS = "#A52A2A", MLE = "#104E8B", GIBBS = "#556B2F")                    # one color per method, names as in est_all / stats
-pars <- colnames(est_all[[1]]$OLS); truth <- setNames(coefs, pars)
-plab <- c(b_0 = "b[0]", b_1 = "b[1]", b_2 = "b[2]", sigma2 = "sigma^2")            # plotmath labels
+plab <- c(b_0 = "b[0]", b_1 = "b[1]", b_2 = "b[2]", sigma2 = "sigma^2")            # plotmath labels, names = parameters
 
-## Sampling distributions
-xr <- sapply(pars, function(p) quantile(unlist(lapply(est_all, function(e) sapply(e, function(m) m[, p]))), c(0.005, 0.995), na.rm = TRUE))  # common x range per parameter
-grid <- expand.grid(n = names(est_all), parameter = pars, method = names(cols), stringsAsFactors = FALSE)
-dens <- do.call(rbind, Map(function(n, p, m) {
-    x <- na.omit(est_all[[n]][[m]][, p]); d <- density(x, from = xr[1, p], to = xr[2, p])
-    data.frame(n = paste("n =", sub("n_", "", n)), parameter = plab[[p]], method = m, x = d$x, y = d$y, mean = mean(x), truth = truth[[p]])
-}, grid$n, grid$parameter, grid$method))
-dens$y <- dens$y / ave(dens$y, dens$n, dens$parameter, FUN = max)                 # each panel peaks at 1, so rows can share the y axis
-dens$n <- factor(dens$n, unique(dens$n)); dens$parameter <- factor(dens$parameter, plab)
+## Helpers
+### Common x range per parameter for a set of methods
+x_range <- function(.methods) sapply(names(plab), function(p) quantile(unlist(lapply(est_all, function(e) sapply(e[.methods], function(m) m[, p]))), c(0.005, 0.995), na.rm = TRUE))
 
-ggplot(dens, aes(x, y, colour = method)) +
-    geom_line(linewidth = 0.8) +
-    geom_vline(data = unique(dens[c("n", "parameter", "truth")]), aes(xintercept = truth), linetype = "dashed", linewidth = 1) +   # true value
-    geom_segment(data = unique(dens[c("n", "parameter", "method", "mean")]), aes(x = mean, xend = mean, y = 0, yend = 0.12), linewidth = 1.2) +  # mean ticks
-    facet_grid(n ~ parameter, scales = "free_x", switch = "y", labeller = labeller(parameter = label_parsed)) + 
-    scale_colour_manual(values = cols, breaks = names(cols), labels = c("OLS", "MLE", "Gibbs")) +
-    labs(x = NULL, y = NULL, colour = NULL, caption = "Dashed line: true value. Ticks at base: mean of each estimator.") +
-    theme_minimal(base_size = 10) +
-    theme(legend.position = "bottom", axis.text.y = element_blank(), panel.grid = element_blank(), panel.border = element_rect(fill = NA, colour = "grey40"), strip.text = element_text(size = 11))
-ggsave(file.path(fig_dir, "fig_densities.png"), width = 10, height = 10, dpi = 160, bg = "white")
+### Densities: rows = sample size, cols = parameter, one curve per method
+plot_densities <- function(.cols, .labels, .file, .xr = x_range(names(.cols))){
+    g <- expand.grid(n = names(est_all), p = names(plab), m = names(.cols), stringsAsFactors = FALSE)
+    dens <- do.call(rbind, Map(function(n, p, m){
+        x <- na.omit(est_all[[n]][[m]][, p]); d <- density(x, from = .xr[1, p], to = .xr[2, p])
+        data.frame(n = factor(sub("n_", "n = ", n), sub("n_", "n = ", names(est_all))), parameter = factor(plab[[p]], plab), method = m,
+                   x = d$x, y = d$y, mean = mean(x), truth = coefs[[p]])
+    }, g$n, g$p, g$m))
+    dens$y <- dens$y / ave(dens$y, dens$n, dens$parameter, FUN = max)              # tallest curve of each panel peaks at 1
 
-## Performance
-perf <- do.call(rbind, lapply(names(stats), function(n) do.call(rbind, lapply(names(stats[[n]]), function(m) {
-    s <- stats[[n]][[m]]; tr <- abs(unname(coefs))
-    data.frame(n = sub("n_", "", n), method = m, parameter = colnames(s),
-               metric = rep(c("RMSPE (%)", "Bias (%)", "Coverage (%)"), each = ncol(s)),
-               value = c(100 * s["rmse", ] / tr, 100 * s["bias", ] / tr, 100 * s["coverage", ]))
-}))))
-perf <- within(perf, {
-    n <- factor(n, sub("n_", "", names(stats)))
-    method <- factor(method, names(cols), c("OLS", "MLE", "Gibbs"))
-    metric <- factor(metric, c("RMSPE (%)", "Bias (%)", "Coverage (%)"))
-    parameter <- factor(parameter, pars, c("b[0]", "b[1]", "b[2]", "sigma^2"))
-})
+    ggplot(dens, aes(x, y, colour = method)) +
+        geom_line(linewidth = 0.8) +
+        geom_vline(aes(xintercept = truth), linetype = "dashed", linewidth = 1) +                               # true value
+        geom_segment(aes(x = mean, xend = mean, y = 0, yend = 0.12), linewidth = 1.2) +                         # mean ticks
+        facet_grid(n ~ parameter, scales = "free_x", switch = "y", labeller = labeller(parameter = label_parsed)) +
+        scale_colour_manual(values = .cols, breaks = names(.cols), labels = .labels) +
+        labs(x = NULL, y = NULL, colour = NULL, caption = "Dashed line: true value. Ticks at base: mean of each estimator.") +
+        theme_minimal(base_size = 10) +
+        theme(legend.position = "bottom", axis.text.y = element_blank(), panel.grid = element_blank(), panel.border = element_rect(fill = NA, colour = "grey40"), strip.text = element_text(size = 11))
+    ggsave(file.path(fig_dir, .file), width = 10, height = 10, dpi = 160, bg = "white")
+}
 
-ggplot(perf, aes(n, value, fill = method)) +
+## [4.1] Densities
+cols <- c(OLS = "#A52A2A", MLE = "#104E8B", MN_0.3 = "#556B2F")
+plot_densities(cols, c("OLS", "MLE", "Gibbs"), "fig_densities.png")
+plot_densities(c(OLS = "#A52A2A", MN_0.1 = "#74C476", MN_0.3 = "#31A354", MN_1 = "#006D2C"), c("OLS", "lambda = 0.1", "lambda = 0.3", "lambda = 1"), "fig_densities_bayes.png",
+               x_range(c("OLS", "MN_0.1", "MN_0.3", "MN_1", "SS_0.1", "SS_0.3", "SS_1")))
+plot_densities(c(OLS = "#A52A2A", SS_0.1 = "#74C476", SS_0.3 = "#31A354", SS_1 = "#006D2C"), c("OLS", "lambda = 0.1", "lambda = 0.3", "lambda = 1"), "fig_densities_bayes_ss.png",
+               x_range(c("OLS", "MN_0.1", "MN_0.3", "MN_1", "SS_0.1", "SS_0.3", "SS_1")))   # same axes as the Minnesota figure
+
+## [4.2] One table with every metric: n x method x parameter x metric
+tab <- do.call(rbind, Map(function(n, m){
+    s <- stats[[n]][[m]]
+    data.frame(n = factor(sub("n_", "", n), sizes), method = m, parameter = factor(unname(plab), plab),
+               metric = factor(rep(c("RMSPE (%)", "Bias (%)", "Coverage (%)", "rel_rmse"), each = 4), c("RMSPE (%)", "Bias (%)", "Coverage (%)", "rel_rmse")),
+               value = unname(c(100 * s["rmse", ] / abs(coefs), 100 * s["bias", ] / abs(coefs), 100 * s["coverage", ], s["rmse", ] / stats[[n]]$OLS["rmse", ])))
+}, rep(names(stats), each = length(stats[[1]])), names(stats[[1]])))
+
+## [4.3] Performance: OLS, MLE, Minnesota lambda = 0.3
+ggplot(subset(tab, method %in% names(cols) & metric != "rel_rmse"), aes(n, value, fill = factor(method, names(cols)))) +
     geom_col(position = position_dodge(0.8), width = 0.75) +
-    geom_hline(data = data.frame(metric = factor(c("Bias (%)", "Coverage (%)"), levels(perf$metric)), y = c(0, 95)),
-               aes(yintercept = y), linetype = "dashed", linewidth = 0.6, colour = "grey20") +       # zero bias, nominal 95%
+    geom_hline(data = data.frame(metric = factor(c("Bias (%)", "Coverage (%)"), levels(tab$metric)), y = c(0, 95)), aes(yintercept = y), linetype = "dashed", linewidth = 0.6) +  # zero bias, nominal 95%
     facet_grid(metric ~ parameter, scales = "free_y", switch = "y", labeller = labeller(parameter = label_parsed)) +
-    scale_fill_manual(values = unname(cols)) +
+    scale_fill_manual(values = cols, breaks = names(cols), labels = c("OLS", "MLE", "Gibbs")) +
     labs(x = "Sample size (n)", y = NULL, fill = NULL) +
     theme_minimal(base_size = 11) +
     theme(legend.position = "bottom", strip.placement = "outside", panel.grid.major.x = element_blank(), panel.grid.minor = element_blank())
 ggsave(file.path(fig_dir, "fig_performance.png"), width = 11, height = 7.5, dpi = 160, bg = "white")
+
+## [4.4] Lambda sensitivity: RMSE relative to OLS, Minnesota prior (steady-state is almost identical)
+heat <- subset(tab, metric == "rel_rmse" & grepl("^MN_", method))
+heat$lambda <- factor(sub("MN_", "", heat$method), lambdas)
+
+ggplot(heat, aes(n, lambda, fill = log2(value))) +
+    geom_tile(colour = "white", linewidth = 0.8) +
+    geom_text(aes(label = sprintf("%.2f", value), colour = abs(log2(value)) > 1.5), size = 3.2) +             # white text on dark cells
+    facet_wrap(~ parameter, nrow = 1, labeller = label_parsed) +
+    scale_fill_gradient2(low = "#2166AC", mid = "grey97", high = "#B2182B", midpoint = 0, limits = c(-3, 3), oob = scales::squish,
+                         breaks = c(-2, 0, 2), labels = c("Bayes better", "Same as OLS", "Bayes worse")) +
+    scale_colour_manual(values = c("grey15", "white"), guide = "none") +
+    labs(x = "Sample size (n)", y = expression(lambda ~ "(small = tight prior)"), fill = NULL,
+         title = "RMSE of Bayes (Minnesota prior) relative to OLS", subtitle = "Below 1 (blue): Bayes is closer to the truth. Above 1 (red): OLS is closer.") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "bottom", legend.key.width = unit(2.5, "cm"), panel.grid = element_blank(), plot.title.position = "plot")
+ggsave(file.path(fig_dir, "fig_lambda_sensitivity.png"), width = 12, height = 4.8, dpi = 160, bg = "white")
+
+# [End-of-file] ----
