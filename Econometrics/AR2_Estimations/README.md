@@ -1,1 +1,8 @@
-Hi this is a dummy text where the readme should go, been busy trying to work around this
+# A primer into bayesian estimation with univariate time series
+
+jorge
+
+
+So basically I generated the data of an AR(2) model (check the single shot model), and try to recover parameters via OLS, exact MLE, and Gibbs sampling. 
+
+I do this because I want to understand what's going on.
